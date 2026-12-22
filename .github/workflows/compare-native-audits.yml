@@ -1,0 +1,52 @@
+name: Compare native console audit scheduling
+on:
+  push:
+    branches: [bench/nonpr-a13204f]
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            digest: 00378b60fc5f5fa7ac160974c7771e6ac43bdd298c4a497efc2d21daa7beb97a
+          - runner: ubuntu-24.04-arm
+            digest: c35e0058509dbd26601b11be3c28245943806c905852e417d6bf12212ca42422
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 160
+    env:
+      IMAGE: ghcr.io/dizys/t3code-docker@sha256:${{ matrix.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pull the tested platform image once
+        run: |
+          docker pull "$IMAGE"
+          lscpu | head -24
+          free -m
+          docker version
+      - name: Compare serial and parallel in fresh containers
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec 9>/tmp/gaslight-t3code-docker.lock
+          flock 9
+          status=0
+          for mode in true false true false; do
+            docker run --rm -d --name trial -e T3_PREINSTALL=none -e T3_SETUP_KEY=fixture "$IMAGE"
+            docker exec trial curl --retry 90 --retry-connrefused --retry-delay 1 -fsS -o /dev/null http://127.0.0.1:3774/hello
+            scripts/console-audits.sh stage trial
+            start=$(date +%s%N)
+            rc=0
+            T3_PARALLEL_AUDITS=$mode scripts/console-audits.sh run trial fixture || rc=$?
+            elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
+            peak=$(docker exec trial cat /sys/fs/cgroup/memory.peak)
+            echo "RESULT parallel=$mode rc=$rc ms=$elapsed peak_bytes=$peak"
+            docker exec trial cat /sys/fs/cgroup/memory.events
+            docker rm -f trial
+            if (( rc )); then status=1; fi
+          done
+          exit "$status"
